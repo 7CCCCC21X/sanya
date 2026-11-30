@@ -1,0 +1,101 @@
+# predict.fun BTC 5 分钟涨跌盘 · 开盘前双边挂单(maker)机器人 —— 默认配置
+# 个人修改建议写在 config/local.yaml（已 gitignore，会覆盖本文件中的同名项）。
+# 价格单位：美元（0~1），例如 0.48 = 48¢。时间：秒（*Sec）或毫秒（*Ms）。
+
+# paper：纸面模拟（默认，不签名、不下单）；live：实盘（启动时必须本人在终端输入确认短语）
+mode: paper
+network: mainnet # mainnet | testnet
+seriesSlug: btc-updown-5m # predict.fun 的 BTC 5 分钟涨跌系列
+
+api:
+  tradingPerMinute: 420 # 交易类接口自限速（平台默认上限 500/分钟）
+  otherPerMinute: 200 # 其他接口自限速（平台默认上限 250/分钟）
+  timeoutMs: 10000
+
+timing:
+  quoteStartSec: 600 # 开盘前多少秒开始挂单
+  cancelLeadSec: 10 # 开盘前多少秒撤掉全部未成交挂单（文档建议 ≥10 秒）
+  noNewOrdersWithinSec: 20 # 开盘前多少秒内不再新下单
+  # 订单签名的过期时间是否必须早于开盘（= 开盘前 cancelLeadSec 秒）。
+  # true：即使程序崩溃，挂单也会在开盘前自动失效（文档：开盘后绝不留单）。
+  #       代价：平台要求过期时间至少 2 分钟后，所以开盘前约 140 秒内不能再下新单（已有挂单照常有效）。
+  requireExpiryBeforeOpen: true
+  minExpirySec: 130 # 平台要求 ≥120 秒，留 10 秒余量
+  discoveryIntervalSec: 30 # 多久刷新一次轮次列表
+  tickMs: 500 # 主循环间隔
+  bookPollMs: 1000 # 订单簿轮询间隔
+  ordersPollMs: 1500 # 实盘：查询自己订单成交情况的间隔
+  tradesPollMs: 2000 # 纸面：拉取成交记录（用于模拟成交）的间隔
+  maxBookAgeMs: 5000 # 盘口超过这么久没更新就不下新单
+  settlementPollSec: 20 # 收盘后查询结算结果的间隔
+  settlementTimeoutMin: 180
+
+# 挂单梯子：涨、跌两边对称挂同样的价格和份数（文档 4.2：主力 47–49¢，可附加 43–46¢ 深档）
+# 约束：最高档 ×2 ≤ pairing.maxPairCost（涨挂价 + 跌挂价 < 100¢，每对成交都有正价差）
+ladder:
+  - { price: 0.49, shares: 10 }
+  - { price: 0.48, shares: 10 }
+  - { price: 0.47, shares: 10 }
+  - { price: 0.46, shares: 5 }
+  - { price: 0.45, shares: 5 }
+  - { price: 0.44, shares: 5 }
+  - { price: 0.43, shares: 5 }
+clipShares: 5 # 每档拆成若干小单，便于一边成交后精确撤量/配平
+minOrderValueUsd: 1.05 # 平台单笔买单最低 1 USDT
+
+pairing:
+  maxPairCost: 0.98 # 对称挂单时：一对（涨+跌）成本上限 → 锁定价差 ≥ 2¢
+  # 一边成交后，同侧剩余挂单：cancel 全撤（默认）；shrink 只保留最深的 shrinkKeepLevels 档
+  sameSideOnFill: cancel
+  shrinkKeepLevels: 2
+  trimOppositeToImbalance: true # 另一侧挂单量不超过配平所需份数（避免反向失衡）
+  balanceToleranceShares: 1 # 两边份数相差不超过这么多视为已配平
+  requoteAfterBalanced: true # 配平后恢复对称挂单（直到单边份数上限）
+  chase: # 提价配对：一边成交后，另一侧可提高买价以提高配平概率（仍只做 maker）
+    enabled: true
+    maxPairCost: 0.99 # 提价后整体一对成本上限 → 至少锁定 1¢
+    maxPrice: 0.55 # 提价单价上限
+    hysteresisTicks: 1 # 已有配对单与目标价相差不超过 1 tick 时不重挂
+
+risk:
+  maxCostPerMarket: 50 # 每盘梯子挂单的成本上限（成交 + 挂单），文档建议每盘风险 ≈$50
+  maxWorstLossPerMarket: 50 # 每盘最坏情况亏损上限（假设挂单全部成交且押错）
+  maxSharesPerSide: 50 # 每盘单边份数上限（含配对单；配对单为降低风险可超出 maxCostPerMarket，但受此限制）
+  maxOpenExposure: 150 # 所有未结算盘最坏亏损之和上限（文档：周末总风险 ≈$150–250）
+  sessionMaxLoss: 200 # 本次运行累计亏损达到此值即熔断（不再开新盘）
+  pauseWindows: # 暂停时段（按开盘时间判断）。文档：周末 12 时、19 时三家都亏，可暂停
+    - { tz: Asia/Shanghai, days: [6, 0], hours: [12, 19] } # 0=周日 6=周六
+  minUsdtReserve: 5 # 实盘：USDT 余额至少保留这么多不用于挂单
+  stopFile: STOP # 在数据目录（storage.dir）下创建此文件 → 立即停止开新仓
+
+# 档位监控（文档 4.5）：单边押中率低于保本价（=挂价）margin 以上且样本足够 → 提示/自动降量
+levelGuard:
+  mode: warn # off | warn（只提示）| auto（自动执行 action）
+  minSamples: 50
+  margin: 0.02
+  action: disable # disable 停挂 | halve 减半
+
+paper: # 纸面成交模型（真实行情 + 反事实估算，见 README）
+  queue: back # back：排在同价位已有挂单之后（保守）；front：排最前（乐观）
+  useBookCross: true # 对手价穿过我方价位视为成交
+  useTrades: true # 用真实成交记录估算我方成交
+  cancelLatencyMs: 300
+  placeLatencyMs: 300
+
+live:
+  # 若用网页端 Predict 账户（智能钱包）：填存款地址（https://predict.fun/portfolio），
+  # .env 中 PREDICT_PRIVATE_KEY 填从 https://predict.fun/account/settings 导出的 Privy 钱包私钥。
+  # 若用普通 EOA 钱包：留空，PREDICT_PRIVATE_KEY 填该钱包私钥。
+  predictAccount: ""
+  selfTradePrevention: CANCEL_TAKER # 防止自己的单互相成交
+  autoRedeem: false # 结算后自动赎回赢方份额（链上交易，会在启动确认中列出）
+  maxRuntimeHours: 0 # >0 时运行这么多小时后自动停止
+  # rpcUrl: https://bsc-dataseed.bnbchain.org/
+
+storage:
+  dir: ./data # 日志与记录：data/<mode>/
+
+log:
+  level: info # debug | info | warn | error
+  tz: Asia/Shanghai # 日志与报表时区（北京时间）
+  toFile: true

@@ -1,0 +1,36 @@
+{
+  "name": "predict-btc5m-maker",
+  "version": "0.1.0",
+  "description": "predict.fun BTC 5 分钟涨跌盘 开盘前双边挂单(maker)机器人 — 默认纸面模拟，实盘需本人确认",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.12"
+  },
+  "scripts": {
+    "paper": "tsx src/cli.ts run --mode paper",
+    "live": "tsx src/cli.ts run --mode live",
+    "sim": "tsx src/cli.ts sim",
+    "report": "tsx src/cli.ts report",
+    "check": "tsx src/cli.ts check",
+    "approve": "tsx src/cli.ts approve",
+    "redeem": "tsx src/cli.ts redeem",
+    "cancel-all": "tsx src/cli.ts cancel-all",
+    "bot": "tsx src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "@predictdotfun/sdk": "1.3.8",
+    "ethers": "6.17.0",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "tsx": "^4.23.15",
+    "typescript": "5.9.3",
+    "vitest": "^4.1.12"
+  }
+}
