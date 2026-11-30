@@ -72,20 +72,32 @@ export class PredictClient {
 
   // —— 订单（需要 JWT） ——
 
+  /** 下单。非幂等：网络错误/超时/5xx 时不自动重试（结果不确定，由调用方按订单哈希追查）。 */
   async createOrder(body: unknown): Promise<ApiCreateOrderResult> {
-    return (await this.http.post<ApiEnvelope<ApiCreateOrderResult>>("/v1/orders", body, { auth: true })).data;
+    return (await this.http.post<ApiEnvelope<ApiCreateOrderResult>>("/v1/orders", body, { auth: true, noRetry: true })).data;
   }
 
-  /** 从订单簿移除订单（链下、免费、立即生效）。单次最多 100 个。 */
+  /**
+   * 从订单簿移除订单（链下、免费、立即生效）。单次最多 100 个。
+   * 注意：只要其中一个订单号不属于当前钱包（含不存在的），整个请求 401、一个都不撤。
+   */
   async removeOrders(ids: string[]): Promise<ApiRemoveResult> {
     const res = await this.http.post<ApiRemoveResult & { data?: ApiRemoveResult }>(
       "/v1/orders/remove",
       { data: { ids } },
-      { auth: true },
+      { auth: true, priority: true },
     );
-    // 文档示例中 removed/noop/rejected 在顶层；兼容放在 data 里的情况
-    const r = res.removed !== undefined ? res : (res.data ?? res);
-    return { success: r.success ?? true, removed: r.removed ?? [], noop: r.noop ?? [], rejected: r.rejected ?? [] };
+    return normalizeRemove(res);
+  }
+
+  /** 按订单哈希移除（单次最多 100 个）。 */
+  async removeOrdersByHash(hashes: string[]): Promise<ApiRemoveResult> {
+    const res = await this.http.post<ApiRemoveResult & { data?: ApiRemoveResult }>(
+      "/v1/orders/remove-by-hash",
+      { data: { hashes } },
+      { auth: true, priority: true },
+    );
+    return normalizeRemove(res);
   }
 
   async getOrders(q: { status?: string; first?: number; after?: string } = {}) {
@@ -129,4 +141,15 @@ export class PredictClient {
     }
     return out;
   }
+}
+
+/** 文档示例中 removed/noop/rejected 在顶层；兼容放在 data 里的情况。 */
+function normalizeRemove(res: ApiRemoveResult & { data?: ApiRemoveResult }): ApiRemoveResult {
+  const r = res.removed !== undefined ? res : (res.data ?? res);
+  return {
+    success: r.success ?? true,
+    removed: (r.removed ?? []).map(String),
+    noop: (r.noop ?? []).map(String),
+    rejected: (r.rejected ?? []).map(String),
+  };
 }

@@ -16,7 +16,7 @@ import { type BotConfig, loadConfig, loadDotEnv, type NetworkInfo, networkInfo, 
 import { bestAsk, bestBid, ticksPerUnit, weiToShares } from "./core/book.js";
 import { indexSetOf, type RoundInfo } from "./core/types.js";
 import { parseRound, RestMarketData } from "./data/marketData.js";
-import { Engine, type LiveHooks } from "./engine/engine.js";
+import { Engine, type InitialPositions, type LiveHooks } from "./engine/engine.js";
 import type { Broker } from "./exec/broker.js";
 import { confirmYesNo, requireTypedConfirmation } from "./exec/confirm.js";
 import { LiveBroker, short } from "./exec/liveBroker.js";
@@ -151,6 +151,7 @@ async function cmdRun(flags: Flags): Promise<void> {
 
   let broker: Broker;
   let live: LiveHooks | undefined;
+  let initialPositions: InitialPositions | undefined;
   if (cfg.mode === "paper") {
     broker = new PaperBroker(cfg.paper, clock);
   } else {
@@ -195,9 +196,19 @@ async function cmdRun(flags: Flags): Promise<void> {
     log.info(`USDT 余额：$${bal.toFixed(2)}`);
     if (bal < cfg.risk.maxCostPerMarket) log.warn(`余额低于每盘成本上限 $${cfg.risk.maxCostPerMarket}，挂单会被资金约束截断`);
     await cancelSeriesOrders(client, cfg, log, false);
+    // 恢复本系列未开盘轮次中已有的仓位（例如上次运行中途退出），计入配平与风控
+    initialPositions = new Map();
+    for (const p of await lb.positionsForMarkets(new Set(rounds.map((r) => r.market.id)))) {
+      const side = p.outcome?.indexSet === 2 ? "DOWN" : "UP";
+      const entry = initialPositions.get(Number(p.market.id)) ?? {};
+      entry[side] = { shares: weiToShares(p.amount), avgPrice: Number(p.averageBuyPriceUsd ?? "") || 0.5 };
+      initialPositions.set(Number(p.market.id), entry);
+    }
+    if (initialPositions.size > 0) log.warn(`发现 ${initialPositions.size} 个未开盘轮次中已有仓位，将计入配平与风控`);
     broker = lb;
     live = {
       usdtBalance: () => lb.usdtBalance(),
+      initialBalance: bal,
       redeem: async (round, side) => {
         const r = await lb.redeem({
           conditionId: round.market.conditionId,
@@ -222,6 +233,7 @@ async function cmdRun(flags: Flags): Promise<void> {
     risk: new RiskManager(cfg.risk, join(cfg.storage.dir, cfg.risk.stopFile)),
     live,
     history: Journal.readRounds(dataDir),
+    initialPositions,
   });
   let sig = 0;
   const onSig = () => {

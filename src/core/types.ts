@@ -115,6 +115,8 @@ export interface BotOrder {
   finalAt?: number;
   /** 最近一次向交易所/模拟器同步该订单的时间 */
   lastCheckedAt?: number;
+  /** 下单结果不确定（可能已在簿上）的时间；按 hash 追踪直到查明 */
+  ambiguousSince?: number;
   rejectReason?: string;
 }
 

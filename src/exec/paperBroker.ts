@@ -211,7 +211,8 @@ export class PaperBroker implements Broker {
       const levels = side === "ASK" ? book.asks : book.bids;
       if (!levels.some((l) => l.ticks === Number(ticksStr))) this.crossConsumed.delete(key);
     }
-    const active = mine.filter((o) => o.activeFrom <= now && now < o.activeUntil && now < o.expiresAt && o.status === "OPEN");
+    // 与成交记录路径一致：撤单生效（activeUntil）之前、过期之前的挂单都算在簿上
+    const active = mine.filter((o) => o.activeFrom <= now && now < o.activeUntil && now < o.expiresAt);
     // 我方 Yes 买单（买涨）：被 Yes 卖盘中价格 ≤ 我方的量穿过
     const bids = active.filter((o) => o.yesSide === "BID").sort((a, b) => b.yesTicks - a.yesTicks);
     for (const o of bids) {

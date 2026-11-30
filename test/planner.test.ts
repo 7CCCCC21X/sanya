@@ -231,3 +231,58 @@ describe("规划器：一边成交后（文档 4.3.1）", () => {
     expect(cancels(a).filter((x) => x.side === "UP")).toHaveLength(0);
   });
 });
+
+describe("规划器：配平量精确（不超买）", () => {
+  const ov = (localId: string, priceTicks: number, remaining: number, cancellable = true): OpenOrderView => ({
+    localId,
+    priceTicks,
+    remaining,
+    cancellable,
+    purpose: "ladder",
+  });
+
+  it("还能下新单时：已有大单会超出需要量 → 撤掉，改挂精确份数", () => {
+    const sides: Record<Side, SideState> = {
+      UP: { filledShares: 2, filledCost: 0.98, open: [] },
+      DOWN: { filledShares: 0, filledCost: 0, open: [ov("big", 49, 5)] },
+    };
+    const a = plan(input({ sides }), P);
+    expect(cancels(a).map((c) => c.localId)).toEqual(["big"]);
+    const p = places(a);
+    expect(p).toHaveLength(1);
+    expect(p[0]!.side).toBe("DOWN");
+    expect(p[0]!.shares).toBe(2.1); // 需要 2 份，最小下单额要求 2.1 份 → 超出 0.1 ≤ 容差
+  });
+
+  it("不能下新单时：只保留成交后能让失衡变小的挂单", () => {
+    const sides: Record<Side, SideState> = {
+      UP: { filledShares: 2, filledCost: 0.98, open: [] },
+      DOWN: { filledShares: 0, filledCost: 0, open: [ov("big", 49, 5), ov("ok", 48, 3)] },
+    };
+    const a = plan(input({ sides, canPlace: false }), P);
+    // 5 份：成交后反向失衡 3 > 2 → 撤；3 份：反向失衡 1 ≤ 容差 → 保留
+    expect(cancels(a).map((c) => c.localId)).toEqual(["big"]);
+    expect(places(a)).toHaveLength(0);
+  });
+
+  it("不可撤（撤单中/结果不确定）的挂单先计入配平量，不会再补单", () => {
+    const sides: Record<Side, SideState> = {
+      UP: { filledShares: 10, filledCost: 4.9, open: [] },
+      DOWN: { filledShares: 0, filledCost: 0, open: [ov("pending", 47, 10, false), ov("x", 49, 5)] },
+    };
+    const a = plan(input({ sides }), P);
+    expect(places(a)).toHaveLength(0);
+    expect(cancels(a).map((c) => c.localId)).toEqual(["x"]);
+  });
+
+  it("同一价位有多笔挂单时，按明确选中的订单保留，而不是按大小", () => {
+    const sides: Record<Side, SideState> = {
+      UP: { filledShares: 3, filledCost: 1.47, open: [] },
+      DOWN: { filledShares: 0, filledCost: 0, open: [ov("a5", 49, 5), ov("b3", 49, 3)] },
+    };
+    const a = plan(input({ sides }), params({ chase: { enabled: false, maxPairCost: 0.99, maxPriceTicks: 55 } }));
+    // 需要 3 份：保留恰好 3 份的那笔，撤掉 5 份的
+    expect(cancels(a).map((c) => c.localId)).toEqual(["a5"]);
+    expect(places(a)).toHaveLength(0);
+  });
+});

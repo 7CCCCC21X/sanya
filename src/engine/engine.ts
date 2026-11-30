@@ -11,7 +11,7 @@ import { bestAsk, ticksPerUnit } from "../core/book.js";
 import type { BotOrder, FillEvent, MarketInfo, RoundInfo, Side, Winner, YesBook } from "../core/types.js";
 import { isFinalStatus, SIDES, sideName } from "../core/types.js";
 import type { MarketDataApi } from "../data/marketData.js";
-import type { Broker, PlaceResult } from "../exec/broker.js";
+import type { Broker, CancelResult, PlaceResult } from "../exec/broker.js";
 import type { RiskManager } from "../risk/risk.js";
 import { flaggedLevels, levelStats, priceKey } from "../stats/levels.js";
 import { computePnl, emptySideFills, estimateRebate, type SideFills } from "../stats/pnl.js";
@@ -26,8 +26,13 @@ type Phase = "WAITING" | "QUOTING" | "CLOSING" | "HOLDING" | "DONE" | "SKIPPED";
 
 export interface LiveHooks {
   usdtBalance(): Promise<number>;
+  /** 启动时已查询到的余额（避免启动后第一盘因为余额尚未刷新而不下单） */
+  initialBalance?: number;
   redeem?(round: RoundInfo, side: Side): Promise<void>;
 }
+
+/** 重启时恢复的已有仓位：市场 → 各方向份数与均价 */
+export type InitialPositions = Map<number, Partial<Record<Side, { shares: number; avgPrice: number }>>>;
 
 export interface EngineOptions {
   cfg: BotConfig;
@@ -41,6 +46,8 @@ export interface EngineOptions {
   live?: LiveHooks;
   /** 历史盘记录（档位监控用） */
   history?: RoundRecord[];
+  /** 实盘重启时账户里已有的仓位（计入配平与风控） */
+  initialPositions?: InitialPositions;
 }
 
 interface RoundState {
@@ -63,6 +70,9 @@ interface RoundState {
   holdingSince: number;
   settleDeadline: number;
   doneAt: number;
+  /** 实盘：最近一次直接从交易所列出并清理该市场挂单的时间 / 结果 */
+  lastSweepAt: number;
+  sweepClean: boolean;
 }
 
 const EPS = 1e-9;
@@ -81,12 +91,15 @@ export class Engine {
   private readonly levelMult = new Map<string, number>();
   private globalPlaceBlockedUntil = 0;
   private balance: { at: number; value: number } | null = null;
+  private balanceRefreshing = false;
+  private redeemQueue: Promise<void> = Promise.resolve();
   private readonly history: RoundRecord[];
   private lastGuardAt = 0;
   private sessionStopLogged = false;
 
   constructor(private readonly o: EngineOptions) {
     this.history = [...(o.history ?? [])];
+    if (o.live?.initialBalance !== undefined) this.balance = { at: o.clock.now(), value: o.live.initialBalance };
     this.applyLevelGuard();
   }
 
@@ -120,6 +133,10 @@ export class Engine {
       if (this.stopRequested && this.canExit()) break;
       await this.o.clock.sleep(this.cfg.timing.tickMs);
     }
+    if (this.o.mode === "live") {
+      // 等待尚未完成的自动赎回（最多 60 秒）
+      await Promise.race([this.redeemQueue, new Promise((r) => setTimeout(r, 60_000))]);
+    }
     this.o.journal.event("engine_stop", { realized: this.o.risk.realizedPnl, settled: this.o.risk.settled });
   }
 
@@ -148,6 +165,9 @@ export class Engine {
   }
 
   async tick(): Promise<void> {
+    // 0) 最优先：到点的盘先撤单（任何可能阻塞的请求都排在它后面）
+    await this.closingPass();
+
     const now = this.o.clock.now();
     if (!this.stopRequested && now - this.lastDiscovery >= this.cfg.timing.discoveryIntervalSec * 1000) {
       this.lastDiscovery = now;
@@ -160,12 +180,13 @@ export class Engine {
       this.o.journal.event("risk_stop", { reason: blocked });
     }
 
-    await this.syncOrders(now);
+    await this.syncOrders(this.o.clock.now());
 
     const list = [...this.rounds.values()].sort((a, b) => a.round.startsAt - b.round.startsAt);
     for (const rs of list) {
       try {
-        await this.stepRound(rs, now, blocked);
+        // 每个盘都用当时的时间（前面的请求可能耗时较长）
+        await this.stepRound(rs, this.o.clock.now(), blocked);
       } catch (err) {
         rs.log.error("处理出错", err);
       }
@@ -226,7 +247,21 @@ export class Engine {
         holdingSince: 0,
         settleDeadline: 0,
         doneAt: 0,
+        lastSweepAt: Number.NEGATIVE_INFINITY,
+        sweepClean: false,
       });
+      const restored = this.o.initialPositions?.get(r.market.id);
+      if (restored) {
+        const rs = this.rounds.get(r.slug)!;
+        const N = ticksPerUnit(r.market.decimalPrecision);
+        for (const side of SIDES) {
+          const pos = restored[side];
+          if (!pos || pos.shares <= EPS) continue;
+          rs.fills.push({ localId: `restored-${side}`, roundSlug: r.slug, side, priceTicks: Math.round(pos.avgPrice * N), shares: pos.shares, ts: now });
+          rs.quoted = true;
+        }
+        log.warn(`恢复已有仓位：涨 ${fmtSh(restored.UP?.shares ?? 0)} / 跌 ${fmtSh(restored.DOWN?.shares ?? 0)}（计入配平与风控）`);
+      }
       log.debug(`发现轮次 ${r.slug}（市场 ${r.market.id}）`);
       this.o.journal.event("round_discovered", { slug: r.slug, marketId: r.market.id, startsAt: r.startsAt });
     }
@@ -242,7 +277,8 @@ export class Engine {
     const recheckMs = this.o.mode === "live" ? 10_000 : 0;
     for (const rs of this.rounds.values()) {
       for (const o of rs.orders.values()) {
-        if (o.status === "PENDING" || o.status === "REJECTED" || !o.orderId) continue;
+        if (o.status === "REJECTED" || (!o.orderId && !o.hash)) continue;
+        if (o.status === "PENDING" && o.ambiguousSince === undefined) continue; // 正在发送中
         if (!isFinalStatus(o.status)) {
           list.push(o);
           continue;
@@ -267,6 +303,21 @@ export class Engine {
       const hit = this.orderIndex.get(u.localId);
       if (!hit) continue;
       const { rs, order } = hit;
+      if (u.orderId && !order.orderId) order.orderId = u.orderId;
+      if (u.notFound) {
+        // 结果不确定的单：交易所持续查不到 → 视为没有下成功
+        if (order.status === "PENDING" && order.ambiguousSince !== undefined && now - order.ambiguousSince > 60_000) {
+          order.status = "REJECTED";
+          order.rejectReason = "not_found";
+          order.finalAt = now;
+          rs.log.info(`结果不确定的订单 ${order.localId} 在交易所查不到，视为未下单`);
+        }
+        continue;
+      }
+      if (order.ambiguousSince !== undefined && order.status === "PENDING") {
+        order.ambiguousSince = undefined;
+        rs.log.info(`结果不确定的订单 ${order.localId} 已在交易所查到（${u.status}），继续正常追踪`);
+      }
       if (u.filledShares > order.filledShares + EPS) {
         const delta = u.filledShares - order.filledShares;
         order.filledShares = u.filledShares;
@@ -331,43 +382,17 @@ export class Engine {
     }
 
     if (rs.phase === "QUOTING") {
-      if (now >= cancelAt || this.stopRequested || mustCancel(rs.round.market)) {
-        rs.phase = "CLOSING";
-        rs.log.info(this.stopRequested ? "停止中：撤掉本盘全部挂单" : `开盘前 ${t.cancelLeadSec}s：撤掉全部未成交挂单`);
-      } else {
-        await this.refreshBook(rs, now);
-        if (this.o.mode !== "live") await this.feedTrades(rs, now);
-        await this.planAndExecute(rs, now, blocked);
-        return;
+      if (this.mustClose(rs, now)) {
+        this.enterClosing(rs);
+        return; // 撤单在下一轮 closingPass 中最优先处理
       }
-    }
-
-    if (rs.phase === "CLOSING") {
-      if (this.o.mode !== "live") {
-        await this.refreshBook(rs, now);
-        await this.feedTrades(rs, now);
-      }
-      const open = [...rs.orders.values()].filter((o) => !isFinalStatus(o.status));
-      const toCancel = open.filter(
-        (o) => o.orderId && (o.cancelRequestedAt === undefined || now - o.cancelRequestedAt > 1000),
-      );
-      if (toCancel.length > 0) await this.executeCancels(rs, toCancel, this.stopRequested ? "stop" : "close", now);
-      const stillOpen = [...rs.orders.values()].filter((o) => !isFinalStatus(o.status));
-      if (stillOpen.length === 0) {
-        rs.phase = "HOLDING";
-        rs.holdingSince = now;
-        rs.settleDeadline = rs.round.endsAt + t.settlementTimeoutMin * 60_000;
-        const st = this.sideStates(rs);
-        rs.log.info(
-          `挂单已全部撤完 → 持有到结算：涨 ${fmtSh(st.UP.filledShares)} 份 / 跌 ${fmtSh(st.DOWN.filledShares)} 份，成本 $${(st.UP.filledCost + st.DOWN.filledCost).toFixed(2)}`,
-        );
-      } else if (now >= T && !rs.closingWarned) {
-        rs.closingWarned = true;
-        rs.log.error(`⚠️ 已开盘但仍有 ${stillOpen.length} 笔挂单未确认撤销，继续重试（订单签名过期时间会兜底）`);
-        this.o.journal.event("close_late", { slug: rs.round.slug, open: stillOpen.map((o) => o.localId) });
-      }
+      await this.refreshBook(rs, now);
+      if (this.o.mode !== "live") await this.feedTrades(rs, now);
+      await this.planAndExecute(rs, blocked);
       return;
     }
+
+    if (rs.phase === "CLOSING") return; // 由 closingPass 处理
 
     if (rs.phase === "HOLDING") {
       if (this.o.mode !== "live" && now - rs.holdingSince < FINAL_GRACE_MS) await this.feedTrades(rs, now);
@@ -390,6 +415,98 @@ export class Engine {
         rs.log.warn("等待结算超时，记为未结算");
         return this.settle(rs, "UNRESOLVED", now);
       }
+    }
+  }
+
+  private mustClose(rs: RoundState, now: number): boolean {
+    const cancelAt = rs.round.startsAt - this.cfg.timing.cancelLeadSec * 1000;
+    return now >= cancelAt || this.stopRequested || mustCancel(rs.round.market);
+  }
+
+  private enterClosing(rs: RoundState): void {
+    if (rs.phase !== "QUOTING") return;
+    rs.phase = "CLOSING";
+    rs.log.info(this.stopRequested ? "停止中：撤掉本盘全部挂单" : `开盘前 ${this.cfg.timing.cancelLeadSec}s：撤掉全部未成交挂单`);
+  }
+
+  /** 每个 tick 最先执行：到点的盘立即进入撤单，并推进所有撤单中的盘。 */
+  private async closingPass(): Promise<void> {
+    const list = [...this.rounds.values()].sort((a, b) => a.round.startsAt - b.round.startsAt);
+    for (const rs of list) {
+      const now = this.o.clock.now();
+      if (rs.phase === "QUOTING" && this.mustClose(rs, now)) this.enterClosing(rs);
+      if (rs.phase !== "CLOSING") continue;
+      try {
+        await this.stepClosing(rs, this.o.clock.now());
+      } catch (err) {
+        rs.log.error("撤单处理出错", err);
+      }
+    }
+  }
+
+  private async stepClosing(rs: RoundState, now: number): Promise<void> {
+    const t = this.cfg.timing;
+    const T = rs.round.startsAt;
+    if (this.o.mode !== "live") {
+      await this.refreshBook(rs, now);
+      await this.feedTrades(rs, now);
+    }
+    const open = [...rs.orders.values()].filter((o) => !isFinalStatus(o.status));
+    const toCancel = open.filter(
+      (o) => (o.orderId || o.hash) && (o.cancelRequestedAt === undefined || now - o.cancelRequestedAt > 1000),
+    );
+    if (toCancel.length > 0) await this.executeCancels(rs, toCancel, this.stopRequested ? "stop" : "close", now);
+
+    // 实盘兜底：直接列出交易所上该市场的全部挂单并移除（含本地没记录到/结果不确定的单）
+    if (this.o.broker.sweep && now - rs.lastSweepAt >= 1000) {
+      rs.lastSweepAt = now;
+      try {
+        const sw = await this.o.broker.sweep(rs.round.market.id);
+        const removed = new Set(sw.removedOrderIds.map(String));
+        let untracked = removed.size;
+        for (const o of rs.orders.values()) {
+          if (o.orderId && removed.has(String(o.orderId))) {
+            untracked--;
+            if (!isFinalStatus(o.status)) {
+              o.status = "CANCELLED";
+              o.finalAt = now;
+              o.lastCheckedAt = undefined;
+            }
+          }
+        }
+        if (untracked > 0) rs.log.warn(`兜底撤单：移除了 ${untracked} 笔本地未追踪的挂单`);
+        rs.sweepClean = sw.remaining === 0;
+        if (rs.sweepClean) {
+          // 交易所上该市场已无挂单：本地仍未终态的单（含结果不确定的）都不在簿上了；
+          // 标记为已撤，宽限期内的同步仍会按哈希补记可能的成交
+          for (const o of rs.orders.values()) {
+            if (!isFinalStatus(o.status)) {
+              o.status = "CANCELLED";
+              o.finalAt = now;
+              o.lastCheckedAt = undefined;
+            }
+          }
+        }
+      } catch (err) {
+        rs.sweepClean = false;
+        rs.log.warn(`兜底撤单失败：${(err as Error).message}`);
+      }
+    }
+
+    const stillOpen = [...rs.orders.values()].filter((o) => !isFinalStatus(o.status));
+    const exchangeClean = this.o.broker.sweep ? rs.sweepClean : true;
+    if (stillOpen.length === 0 && exchangeClean) {
+      rs.phase = "HOLDING";
+      rs.holdingSince = now;
+      rs.settleDeadline = rs.round.endsAt + t.settlementTimeoutMin * 60_000;
+      const st = this.sideStates(rs);
+      rs.log.info(
+        `挂单已全部撤完 → 持有到结算：涨 ${fmtSh(st.UP.filledShares)} 份 / 跌 ${fmtSh(st.DOWN.filledShares)} 份，成本 $${(st.UP.filledCost + st.DOWN.filledCost).toFixed(2)}`,
+      );
+    } else if (now >= T && !rs.closingWarned) {
+      rs.closingWarned = true;
+      rs.log.error(`⚠️ 已开盘但仍有 ${stillOpen.length} 笔挂单未确认撤销，继续重试（订单签名过期时间会兜底）`);
+      this.o.journal.event("close_late", { slug: rs.round.slug, open: stillOpen.map((o) => o.localId) });
     }
   }
 
@@ -473,28 +590,41 @@ export class Engine {
     return Math.max(target, minExp);
   }
 
-  private async fundsAvailable(now: number): Promise<number> {
+  /** 可用于新挂单的资金。余额在后台刷新（带超时），不阻塞主循环。 */
+  private fundsAvailable(now: number): number {
     if (this.o.mode !== "live" || !this.o.live) return Number.POSITIVE_INFINITY;
-    if (!this.balance || now - this.balance.at > 20_000) {
-      try {
-        this.balance = { at: now, value: await this.o.live.usdtBalance() };
-      } catch (err) {
-        this.o.log.warn(`查询 USDT 余额失败：${(err as Error).message}`);
-        // 20 秒后再试；没有可用余额数据时按 0 处理（不下新单）
-        this.balance = { at: now, value: this.balance?.value ?? 0 };
-      }
+    const live = this.o.live;
+    if (!this.balanceRefreshing && (!this.balance || now - this.balance.at > 20_000)) {
+      this.balanceRefreshing = true;
+      const startedAt = now;
+      live
+        .usdtBalance()
+        .then((v) => {
+          this.balance = { at: startedAt, value: v };
+        })
+        .catch((err: Error) => {
+          this.o.log.warn(`查询 USDT 余额失败：${err.message}`);
+          this.balance = { at: this.o.clock.now(), value: this.balance?.value ?? 0 };
+        })
+        .finally(() => {
+          this.balanceRefreshing = false;
+        });
     }
+    if (!this.balance) return 0;
     let reserved = 0;
     for (const rs of this.rounds.values()) {
       const N = ticksPerUnit(rs.round.market.decimalPrecision);
       for (const o of rs.orders.values()) {
         if (!isFinalStatus(o.status)) reserved += ((o.shares - o.filledShares) * o.priceTicks) / N;
       }
+      // 余额快照之后才记录的成交，其花费可能尚未反映在余额里
+      for (const f of rs.fills) if (f.ts > this.balance.at) reserved += (f.shares * f.priceTicks) / N;
     }
-    return Math.max(0, this.balance!.value - this.cfg.risk.minUsdtReserve - reserved);
+    return Math.max(0, this.balance.value - this.cfg.risk.minUsdtReserve - reserved);
   }
 
-  private async planAndExecute(rs: RoundState, now: number, blocked: string | null): Promise<void> {
+  private async planAndExecute(rs: RoundState, blocked: string | null): Promise<void> {
+    const now = this.o.clock.now(); // 拉取盘口之后的时间
     const p = rs.params!;
     const m = rs.round.market;
     const bookFresh = !!rs.book && now - rs.book.fetchedAt <= this.cfg.timing.maxBookAgeMs;
@@ -526,19 +656,23 @@ export class Engine {
       cancelAll: false,
       maxCommittedCost: this.cfg.risk.maxCostPerMarket,
       maxWorstLoss: this.o.risk.maxWorstLossFor(thisWorst, totalWorst),
-      fundsAvailable: canPlace ? await this.fundsAvailable(now) : 0,
+      fundsAvailable: canPlace ? this.fundsAvailable(now) : 0,
     };
     const actions = plan(input, p);
     if (actions.length === 0) return;
 
     const cancels = actions.filter((a): a is Extract<PlanAction, { kind: "cancel" }> => a.kind === "cancel");
-    const places = actions.filter((a): a is Extract<PlanAction, { kind: "place" }> => a.kind === "place");
+    let places = actions.filter((a): a is Extract<PlanAction, { kind: "place" }> => a.kind === "place");
     if (cancels.length > 0) {
       const orders = cancels.map((c) => rs.orders.get(c.localId)).filter((o): o is BotOrder => !!o);
-      await this.executeCancels(rs, orders, cancels[0]!.reason, now);
+      const res = await this.executeCancels(rs, orders, cancels[0]!.reason, now);
+      // 规划假设这些撤单都成功；凡有未确认移除的（失败/暂不能撤/已成交或已撤）一侧，本轮不补新单，等下一轮按最新状态重新规划
+      const unconfirmed = new Set<Side>();
+      for (const o of orders) if (!res || !res.removed.includes(o.localId)) unconfirmed.add(o.side);
+      if (unconfirmed.size > 0) places = places.filter((a) => !unconfirmed.has(a.side));
     }
     if (places.length > 0 && expiresAt !== null) {
-      await mapLimit(places, 4, (a) => this.executePlace(rs, a, expiresAt, now));
+      await mapLimit(places, 4, (a) => this.executePlace(rs, a));
     }
     const committed = (() => {
       const st = this.sideStates(rs);
@@ -549,22 +683,23 @@ export class Engine {
     rs.maxCommitted = Math.max(rs.maxCommitted, committed);
   }
 
-  private async executeCancels(rs: RoundState, orders: BotOrder[], reason: string, now: number): Promise<void> {
-    if (orders.length === 0) return;
+  private async executeCancels(rs: RoundState, orders: BotOrder[], reason: string, now: number): Promise<CancelResult | null> {
+    if (orders.length === 0) return null;
     for (const o of orders) o.cancelRequestedAt = now;
-    let res;
+    let res: CancelResult;
     try {
       res = await this.o.broker.cancel(orders);
     } catch (err) {
       rs.log.warn(`撤单失败：${(err as Error).message}`);
       for (const o of orders) o.cancelRequestedAt = undefined;
-      return;
+      return null;
     }
     for (const id of res.removed) {
       const o = rs.orders.get(id);
       if (!o || isFinalStatus(o.status)) continue;
       o.status = "CANCELLED";
       o.finalAt = now;
+      o.lastCheckedAt = undefined; // 下一次同步立即复查（撤单前可能已有成交在结算中）
       rs.counters.cancelled++;
     }
     for (const id of [...res.rejected, ...res.failed]) {
@@ -585,15 +720,16 @@ export class Engine {
       rejected: res.rejected,
       failed: res.failed,
     });
+    return res;
   }
 
-  private async executePlace(
-    rs: RoundState,
-    a: Extract<PlanAction, { kind: "place" }>,
-    expiresAt: number,
-    now: number,
-  ): Promise<void> {
-    if (now < this.globalPlaceBlockedUntil || now < rs.placeBlockedUntil) return;
+  private async executePlace(rs: RoundState, a: Extract<PlanAction, { kind: "place" }>): Promise<void> {
+    // 发送前用当前时间重新检查时间窗口与过期时间
+    const now = this.o.clock.now();
+    if (now < this.globalPlaceBlockedUntil || now < rs.placeBlockedUntil || this.stopRequested) return;
+    if (this.mustClose(rs, now)) return;
+    const expiresAt = this.orderExpiry(rs.round.startsAt, now);
+    if (expiresAt === null) return;
     const order: BotOrder = {
       localId: `o${++this.seq}`,
       roundSlug: rs.round.slug,
@@ -633,6 +769,17 @@ export class Engine {
         purpose: a.purpose,
         expiresAt,
       });
+      return;
+    }
+    if (r.ambiguous && r.hash) {
+      // 结果不确定：订单可能已在簿上。按哈希继续追踪（计入挂单与风控，不会重复下同样的单），
+      // 由同步查明；开盘前的兜底撤单也会把它从交易所移除。
+      order.hash = r.hash;
+      order.ambiguousSince = now;
+      rs.quoted = true;
+      rs.placeBlockedUntil = Math.max(rs.placeBlockedUntil, now + 3000);
+      rs.log.warn(`下单结果不确定（${r.error}），按订单哈希追踪：买${sideName(a.side)} ${cents(a.priceTicks, N)} × ${fmtSh(a.shares)}`);
+      this.o.journal.event("place_ambiguous", { slug: rs.round.slug, localId: order.localId, hash: r.hash, error: r.error, message: r.message });
       return;
     }
     order.status = "REJECTED";
@@ -722,14 +869,18 @@ export class Engine {
       );
       if (this.o.mode === "live" && this.cfg.live.autoRedeem && this.o.live?.redeem && winner !== "UNRESOLVED") {
         const sidesToRedeem: Side[] = winner === "TIE" ? ["UP", "DOWN"] : [winner];
+        const redeem = this.o.live.redeem.bind(this.o.live);
         for (const s of sidesToRedeem) {
           if (fills[s].shares <= EPS) continue;
-          try {
-            await this.o.live.redeem(rs.round, s);
-            rs.log.info(`已赎回 ${sideName(s)} 份额`);
-          } catch (err) {
-            rs.log.warn(`自动赎回失败（可稍后运行 npm run redeem）：${(err as Error).message}`);
-          }
+          // 链上交易可能要等一会儿：放到后台队列依次执行，不阻塞主循环
+          this.redeemQueue = this.redeemQueue.then(async () => {
+            try {
+              await redeem(rs.round, s);
+              rs.log.info(`已赎回 ${sideName(s)} 份额`);
+            } catch (err) {
+              rs.log.warn(`自动赎回失败（可稍后运行 npm run redeem）：${(err as Error).message}`);
+            }
+          });
         }
       }
     } else {

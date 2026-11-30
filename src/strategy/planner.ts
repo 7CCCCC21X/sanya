@@ -73,6 +73,10 @@ interface Desired {
   purpose: OrderPurpose;
   /** 只保留已有挂单，不新增 */
   keepOnly?: boolean;
+  /** 明确要保留的已有挂单（按 localId） */
+  keepIds?: string[];
+  /** 精确模式：该价位除 keepIds 外的已有挂单一律撤掉（配平单要求份数精确，不能因为保留大单而超买） */
+  exact?: boolean;
 }
 
 const EPS = 1e-9;
@@ -167,7 +171,13 @@ export function plan(input: PlanInput, p: PlannerParams): PlanAction[] {
       const byPrice = groupByPrice(sides[H].open);
       for (const [price, orders] of byPrice) {
         if (price <= threshold) {
-          desired[H].push({ priceTicks: price, shares: sum(orders.map((o) => o.remaining)), purpose: "ladder", keepOnly: true });
+          desired[H].push({
+            priceTicks: price,
+            shares: sum(orders.map((o) => o.remaining)),
+            purpose: "ladder",
+            keepOnly: true,
+            keepIds: orders.map((o) => o.localId),
+          });
         }
       }
     }
@@ -197,34 +207,64 @@ export function plan(input: PlanInput, p: PlannerParams): PlanAction[] {
     if (p.chase.enabled && chaseCap > bestBase && chaseCap > 0) preferred = { price: chaseCap, purpose: "chase" };
     else if (baseLevels.length > 0) preferred = { price: bestBase, purpose: "pair" };
 
-    // 已有挂单中，价格仍满足配对成本约束的 → 可以继续保留
+    // 不可撤的挂单（未确认 / 撤单中 / 下单结果不确定）无论如何都还在，先计入已有配平量
+    const fixed = sides[L].open.filter((o) => !o.cancellable);
+    let have = 0;
+    for (const o of fixed) {
+      desired[L].push({ priceTicks: o.priceTicks, shares: o.remaining, purpose: o.purpose, keepOnly: true, keepIds: [o.localId] });
+      have += o.remaining;
+    }
+    // 可撤的已有挂单中，价格仍满足配对成本约束的 → 候选保留
     const capAny = Math.max(baseCap, chaseCap);
     const acceptable = sides[L].open
-      .filter((o) => o.priceTicks <= capAny || !o.cancellable)
-      .sort((a, b) => b.priceTicks - a.priceTicks);
-    const keepFrom = (list: OpenOrderView[], limit: number): number => {
+      .filter((o) => o.cancellable && o.priceTicks <= capAny)
+      .sort((a, b) => b.priceTicks - a.priceTicks || a.remaining - b.remaining);
+    const tol = p.balanceToleranceShares;
+    /**
+     * 选出要保留的挂单：strict=true（还能下新单）时，保留后若全部成交、超出需要量不得超过容差，
+     * 超出的大单撤掉、改挂精确份数；strict=false（不能再下新单）时，只要成交后失衡变小就保留。
+     */
+    const keepSelect = (list: OpenOrderView[], target: number, strict: boolean): number => {
       let kept = 0;
       for (const o of list) {
-        if (kept >= limit - EPS) break;
-        desired[L].push({ priceTicks: o.priceTicks, shares: o.remaining, purpose: o.purpose, keepOnly: true });
+        const short = target - kept;
+        if (short <= EPS) break;
+        const overshoot = o.remaining - short;
+        const ok = overshoot <= tol + EPS || (!strict && overshoot < short - EPS);
+        if (!ok) continue;
+        desired[L].push({ priceTicks: o.priceTicks, shares: o.remaining, purpose: o.purpose, keepOnly: true, keepIds: [o.localId] });
         kept += o.remaining;
       }
       return kept;
     };
+    const keepRest = (list: OpenOrderView[], limit: number) => {
+      let kept = 0;
+      for (const o of list) {
+        if (kept >= limit - EPS) break;
+        desired[L].push({ priceTicks: o.priceTicks, shares: o.remaining, purpose: o.purpose, keepOnly: true, keepIds: [o.localId] });
+        kept += o.remaining;
+      }
+    };
 
     if (pairTarget > EPS) {
       if (!input.canPlace || preferred === null) {
-        keepFrom(acceptable, keepTarget);
+        have += keepSelect(acceptable, pairTarget - have, false);
+        if (!p.trimOppositeToImbalance) {
+          const chosen = new Set(desired[L].flatMap((d) => d.keepIds ?? []));
+          keepRest(acceptable.filter((o) => !chosen.has(o.localId)), Math.max(0, keepTarget - have));
+        }
       } else {
         // 已有挂单价格足够接近目标价（迟滞，避免反复撤挂）→ 不重挂
         const goodEnough = acceptable.filter((o) => o.priceTicks >= preferred.price - p.chaseHysteresisTicks);
-        const goodQty = keepFrom(goodEnough, pairTarget);
-        const shortfall = pairTarget - goodQty;
-        if (shortfall > EPS) desired[L].push({ priceTicks: preferred.price, shares: round2(shortfall), purpose: preferred.purpose });
+        have += keepSelect(goodEnough, pairTarget - have, true);
+        const shortfall = pairTarget - have;
+        if (shortfall > tol + EPS) {
+          desired[L].push({ priceTicks: preferred.price, shares: round2(shortfall), purpose: preferred.purpose, exact: true });
+        }
         if (!p.trimOppositeToImbalance) {
           // 不裁剪时，其余满足价格约束的已有挂单也继续保留
-          const rest = acceptable.filter((o) => !goodEnough.includes(o));
-          keepFrom(rest, Math.max(0, keepTarget - pairTarget));
+          const chosen = new Set(desired[L].flatMap((d) => d.keepIds ?? []));
+          keepRest(acceptable.filter((o) => !chosen.has(o.localId)), Math.max(0, keepTarget - pairTarget));
         }
       }
     }
@@ -241,21 +281,26 @@ export function plan(input: PlanInput, p: PlannerParams): PlanAction[] {
       if (prev) {
         prev.shares += d.shares;
         prev.keepOnly = !!prev.keepOnly && !!d.keepOnly;
+        prev.exact = !!prev.exact || !!d.exact;
+        prev.keepIds = [...(prev.keepIds ?? []), ...(d.keepIds ?? [])];
         if (!d.keepOnly) prev.purpose = d.purpose;
-      } else want.set(d.priceTicks, { ...d });
+      } else want.set(d.priceTicks, { ...d, keepIds: [...(d.keepIds ?? [])] });
     }
     for (const [price, orders] of byPrice) {
       const d = want.get(price);
       const target = d ? d.shares : 0;
-      // 保留剩余量大的单，直到不少于目标量；其余撤掉
-      const sorted = [...orders].sort((a, b) => b.remaining - a.remaining);
+      const explicit = new Set(d?.keepIds ?? []);
       let kept = 0;
-      for (const o of sorted) {
-        if (kept < target - EPS || !o.cancellable) {
-          kept += o.remaining;
-        } else {
-          cancels.push({ kind: "cancel", localId: o.localId, side: s, reason: d ? "trim" : "not-wanted" });
-        }
+      // 1) 明确保留的、以及不可撤的
+      const rest: OpenOrderView[] = [];
+      for (const o of orders) {
+        if (explicit.has(o.localId) || !o.cancellable) kept += o.remaining;
+        else rest.push(o);
+      }
+      // 2) 其余：非精确模式下按剩余量从大到小保留到目标量；精确模式下全部撤掉
+      for (const o of [...rest].sort((a, b) => b.remaining - a.remaining)) {
+        if (d && !d.exact && kept < target - EPS) kept += o.remaining;
+        else cancels.push({ kind: "cancel", localId: o.localId, side: s, reason: d ? "trim" : "not-wanted" });
       }
       if (d) d.shares = Math.max(0, d.shares - kept);
     }

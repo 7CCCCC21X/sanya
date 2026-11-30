@@ -4,6 +4,8 @@
  * ⚠️ 只有在用户本人于启动时完成确认（见 confirm.ts）后才会被创建。
  * - 所有订单都是 post-only 限价买单（只做 maker，不吃单；平台对 maker 不收费）。
  * - 订单签名时带过期时间（默认早于开盘），即使程序崩溃也不会把单留到开盘后。
+ * - 下单结果不确定（网络错误、超时、5xx、重复订单）时，返回已签名订单的哈希，
+ *   由引擎按哈希继续追踪；开盘前撤单时还会直接从交易所列出该市场所有挂单全部移除（sweep）。
  */
 import {
   type ApprovalCheck,
@@ -16,12 +18,12 @@ import {
 import type { Wallet } from "ethers";
 import type { PredictClient } from "../api/client.js";
 import { PredictApiError } from "../api/http.js";
-import type { ApiOrderData } from "../api/types.js";
+import type { ApiOrderData, ApiPosition, ApiRemoveResult } from "../api/types.js";
 import { sharesToWei, ticksToWei } from "../core/book.js";
 import type { BotOrder, OrderStatus } from "../core/types.js";
 import type { Logger } from "../util/log.js";
 import type { Clock } from "../util/time.js";
-import type { Broker, CancelResult, OrderUpdate, PlaceRequest, PlaceResult } from "./broker.js";
+import type { Broker, CancelResult, OrderUpdate, PlaceRequest, PlaceResult, SweepResult } from "./broker.js";
 import { ethersCjs } from "./ethersCjs.js";
 
 export interface LiveOptions {
@@ -39,6 +41,25 @@ const DEFAULT_RPC: Record<56 | 97, string> = {
 };
 
 const JWT_REFRESH_MS = 12 * 3600_000; // JWT 有效期 24 小时，12 小时刷新一次
+/** JWT 刚拿到不久又收到 401：多半不是过期（例如撤单列表里有不属于本钱包的订单号），不再重复登录 */
+const RELOGIN_COOLDOWN_MS = 60_000;
+const RPC_TIMEOUT_MS = 8000;
+
+function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`${what} 超时（${ms / 1000}s）`)), ms);
+    p.then(
+      (v) => {
+        clearTimeout(t);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(t);
+        reject(e);
+      },
+    );
+  });
+}
 
 export class LiveBroker implements Broker {
   readonly mode = "live" as const;
@@ -73,6 +94,7 @@ export class LiveBroker implements Broker {
       : await OrderBuilder.make(chain, signer);
     this.signerAddress = this.opts.predictAccount || this.wallet.address;
     this.client.http.onUnauthorized = async () => {
+      if (this.clock.now() - this.jwtAt < RELOGIN_COOLDOWN_MS) return false;
       await this.login();
       return true;
     };
@@ -100,16 +122,16 @@ export class LiveBroker implements Broker {
     if (!this.client.http.hasJwt() || this.clock.now() - this.jwtAt > JWT_REFRESH_MS) await this.login();
   }
 
-  /** USDT 余额（链上读取）。 */
+  /** USDT 余额（链上读取，带超时）。 */
   async usdtBalance(): Promise<number> {
-    const wei = await this.builder.balanceOf("USDT");
+    const wei = await withTimeout(this.builder.balanceOf("USDT"), RPC_TIMEOUT_MS, "查询 USDT 余额");
     return Number(wei / 10n ** 12n) / 1e6;
   }
 
   /** 买单所需的授权步骤及是否已满足。 */
   async checkTradeApprovals(isYieldBearing: boolean): Promise<ApprovalCheck[]> {
     const steps = this.builder.getApprovalSteps({ operation: "TRADE", isNegRisk: false, isYieldBearing, side: SdkSide.BUY });
-    return this.builder.checkApprovals(steps);
+    return withTimeout(this.builder.checkApprovals(steps), 20_000, "查询授权");
   }
 
   async runApprovals(steps: ApprovalStep[]): Promise<boolean> {
@@ -129,8 +151,16 @@ export class LiveBroker implements Broker {
     });
   }
 
+  /** 当前账户在指定市场的仓位（重启时恢复用）。 */
+  async positionsForMarkets(marketIds: Set<number>): Promise<ApiPosition[]> {
+    await this.ensureJwt();
+    const all = await this.client.getAllPositions();
+    return all.filter((p) => marketIds.has(Number(p.market?.id)) && BigInt(p.amount || "0") > 0n);
+  }
+
   async place({ order, round }: PlaceRequest): Promise<PlaceResult> {
     const m = round.market;
+    let hash: string | undefined;
     try {
       await this.ensureJwt();
       const amounts = this.builder.getLimitOrderAmounts({
@@ -151,7 +181,7 @@ export class LiveBroker implements Broker {
       });
       const typed = this.builder.buildTypedData(built, { isNegRisk: m.isNegRisk, isYieldBearing: m.isYieldBearing });
       const signed = await this.builder.signTypedDataOrder(typed);
-      const hash = this.builder.buildTypedDataHash(typed);
+      hash = this.builder.buildTypedDataHash(typed);
       const body: Record<string, unknown> = {
         data: {
           order: { ...signed, hash },
@@ -162,36 +192,122 @@ export class LiveBroker implements Broker {
         },
       };
       const res = await this.client.createOrder(body);
-      return { ok: true, orderId: String(res.orderId), hash: res.orderHash || hash };
+      const orderId = res?.orderId !== undefined && res?.orderId !== null ? String(res.orderId) : "";
+      if (!orderId || orderId === "undefined") {
+        // 201 但没有订单号：订单可能已在簿上 → 按哈希追踪
+        return { ok: false, error: "missing_order_id", message: "下单响应缺少 orderId", retryable: false, hash: res?.orderHash || hash, ambiguous: true };
+      }
+      return { ok: true, orderId, hash: res.orderHash || hash };
     } catch (err) {
       if (err instanceof PredictApiError) {
-        return { ok: false, error: err.code, message: err.message, retryable: err.status === 0 || err.status === 429 || err.status >= 500 };
+        const ambiguous = err.ambiguous || err.code === "create_order_duplicate_order";
+        return { ok: false, error: err.code, message: err.message, retryable: err.status === 429, hash, ambiguous: ambiguous && !!hash };
       }
-      return { ok: false, error: "exception", message: (err as Error).message, retryable: false };
+      // 签名前的本地异常不会有订单发出；签名后才出现的异常结果不确定
+      return { ok: false, error: "exception", message: (err as Error).message, retryable: false, hash, ambiguous: !!hash };
     }
+  }
+
+  /** 按订单号撤单；整批 401（含不属于本钱包/不存在的订单号）时改按哈希撤，再不行逐个撤以隔离问题订单。 */
+  private async removeBatch(batch: BotOrder[]): Promise<{ result: ApiRemoveResult; byHash: boolean } | null> {
+    const ids = batch.filter((o) => o.orderId).map((o) => String(o.orderId));
+    const hashes = batch.filter((o) => !o.orderId && o.hash).map((o) => o.hash!);
+    const merged: ApiRemoveResult = { success: true, removed: [], noop: [], rejected: [] };
+    let usedHash = false;
+    const add = (r: ApiRemoveResult) => {
+      merged.removed.push(...r.removed);
+      merged.noop.push(...r.noop);
+      merged.rejected!.push(...(r.rejected ?? []));
+    };
+    if (ids.length > 0) {
+      try {
+        add(await this.client.removeOrders(ids));
+      } catch (err) {
+        if (!(err instanceof PredictApiError && err.status === 401)) throw err;
+        this.log.warn("按订单号撤单整批被拒（401），改为按订单哈希撤单");
+        const withHash = batch.filter((o) => o.orderId && o.hash);
+        try {
+          add(await this.client.removeOrdersByHash(withHash.map((o) => o.hash!)));
+          usedHash = true;
+        } catch {
+          // 逐个撤，隔离出问题的订单
+          for (const o of withHash) {
+            try {
+              add(await this.client.removeOrdersByHash([o.hash!]));
+              usedHash = true;
+            } catch (e) {
+              this.log.warn(`撤单失败 ${o.localId}：${(e as Error).message}`);
+            }
+          }
+        }
+      }
+    }
+    if (hashes.length > 0) {
+      add(await this.client.removeOrdersByHash(hashes));
+      usedHash = true;
+    }
+    return { result: merged, byHash: usedHash };
   }
 
   async cancel(orders: BotOrder[]): Promise<CancelResult> {
     const res: CancelResult = { removed: [], noop: [], rejected: [], failed: [] };
-    const withId = orders.filter((o) => o.orderId);
-    for (const o of orders) if (!o.orderId) res.failed.push(o.localId);
-    for (let i = 0; i < withId.length; i += 100) {
-      const batch = withId.slice(i, i + 100);
-      const idToLocal = new Map(batch.map((o) => [String(o.orderId), o.localId]));
+    const usable = orders.filter((o) => o.orderId || o.hash);
+    for (const o of orders) if (!o.orderId && !o.hash) res.failed.push(o.localId);
+    for (let i = 0; i < usable.length; i += 100) {
+      const batch = usable.slice(i, i + 100);
       try {
         await this.ensureJwt();
-        const r = await this.client.removeOrders([...idToLocal.keys()]);
-        const seen = new Set<string>();
-        for (const id of r.removed) if (idToLocal.has(String(id))) (res.removed.push(idToLocal.get(String(id))!), seen.add(String(id)));
-        for (const id of r.noop) if (idToLocal.has(String(id))) (res.noop.push(idToLocal.get(String(id))!), seen.add(String(id)));
-        for (const id of r.rejected ?? []) if (idToLocal.has(String(id))) (res.rejected.push(idToLocal.get(String(id))!), seen.add(String(id)));
-        for (const [id, local] of idToLocal) if (!seen.has(id)) res.failed.push(local);
+        const out = await this.removeBatch(batch);
+        if (!out) {
+          res.failed.push(...batch.map((o) => o.localId));
+          continue;
+        }
+        const keyOf = (o: BotOrder) => new Set([String(o.orderId ?? ""), (o.hash ?? "").toLowerCase()].filter(Boolean));
+        const match = (list: string[], o: BotOrder) => {
+          const keys = keyOf(o);
+          return list.some((x) => keys.has(String(x)) || keys.has(String(x).toLowerCase()));
+        };
+        for (const o of batch) {
+          if (match(out.result.removed, o)) res.removed.push(o.localId);
+          else if (match(out.result.noop, o)) res.noop.push(o.localId);
+          else if (match(out.result.rejected ?? [], o)) res.rejected.push(o.localId);
+          else res.failed.push(o.localId);
+        }
       } catch (err) {
         this.log.warn(`撤单请求失败：${(err as Error).message}`);
-        res.failed.push(...idToLocal.values());
+        res.failed.push(...batch.map((o) => o.localId));
       }
     }
     return res;
+  }
+
+  /** 列出交易所上该市场的全部挂单并移除（不依赖本地记录）。 */
+  async sweep(marketId: number): Promise<SweepResult> {
+    await this.ensureJwt();
+    const open = (await this.client.getAllOpenOrders()).filter((o) => Number(o.marketId) === marketId);
+    if (open.length === 0) return { removedOrderIds: [], remaining: 0 };
+    const removedOrderIds: string[] = [];
+    let remaining = 0;
+    for (let i = 0; i < open.length; i += 100) {
+      const batch = open.slice(i, i + 100);
+      try {
+        const r = await this.client.removeOrders(batch.map((o) => String(o.id)));
+        removedOrderIds.push(...r.removed, ...r.noop);
+        remaining += batch.length - r.removed.length - r.noop.length;
+      } catch (err) {
+        this.log.warn(`兜底撤单失败（市场 ${marketId}）：${(err as Error).message}`);
+        // 改按哈希
+        try {
+          const r = await this.client.removeOrdersByHash(batch.map((o) => o.order.hash));
+          const removedHashes = new Set([...r.removed, ...r.noop].map((h) => h.toLowerCase()));
+          for (const o of batch) if (removedHashes.has(o.order.hash.toLowerCase())) removedOrderIds.push(String(o.id));
+          remaining += batch.length - removedHashes.size;
+        } catch {
+          remaining += batch.length;
+        }
+      }
+    }
+    return { removedOrderIds, remaining };
   }
 
   async sync(orders: BotOrder[]): Promise<OrderUpdate[]> {
@@ -211,13 +327,23 @@ export class LiveBroker implements Broker {
         try {
           api = await this.client.getOrderByHash(o.hash);
         } catch (err) {
-          // 新单刚提交时可能短暂 404；其他错误下次再试
-          if (!(err instanceof PredictApiError && err.status === 404)) this.log.debug(`查询订单 ${o.hash} 失败: ${(err as Error).message}`);
+          if (err instanceof PredictApiError && err.status === 404) {
+            out.push({ localId: o.localId, filledShares: o.filledShares, status: o.status, notFound: true });
+          } else {
+            this.log.debug(`查询订单 ${o.hash} 失败: ${(err as Error).message}`);
+          }
           continue;
         }
       }
       if (!api) continue;
-      out.push({ localId: o.localId, filledShares: filledShares(o.shares, api), status: api.status as OrderStatus });
+      const status = api.status as OrderStatus;
+      out.push({
+        localId: o.localId,
+        // 交易所报告"完全成交"即视为全部成交
+        filledShares: status === "FILLED" ? o.shares : filledShares(o.shares, api),
+        status,
+        orderId: api.id !== undefined && api.id !== null ? String(api.id) : undefined,
+      });
     }
     return out;
   }
