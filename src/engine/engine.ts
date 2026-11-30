@@ -480,7 +480,8 @@ export class Engine {
         this.balance = { at: now, value: await this.o.live.usdtBalance() };
       } catch (err) {
         this.o.log.warn(`查询 USDT 余额失败：${(err as Error).message}`);
-        if (!this.balance) return 0;
+        // 20 秒后再试；没有可用余额数据时按 0 处理（不下新单）
+        this.balance = { at: now, value: this.balance?.value ?? 0 };
       }
     }
     let reserved = 0;
