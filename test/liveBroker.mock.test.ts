@@ -34,8 +34,8 @@ const srv = {
   jwtCounter: 0,
   jwt: "",
   fail401Once: false,
-  /** null 正常；502：接受订单但返回 502；duplicate：返回重复订单错误 */
-  createMode: null as null | 502 | "duplicate",
+  /** null 正常；502：接受订单但返回 502；duplicate：返回重复订单错误；429：限速（未处理） */
+  createMode: null as null | 502 | 429 | "duplicate",
   remove401: false,
   createPosts: 0,
   bodies: [] as Record<string, unknown>[],
@@ -83,6 +83,10 @@ beforeAll(async () => {
       srv.bodies.push(body as Record<string, unknown>);
       const d = (body as { data: { order: Record<string, unknown> & { hash: string; takerAmount: string } } }).data;
       if (srv.createMode === "duplicate") return err(res, 400, "create_order_duplicate_order");
+      if (srv.createMode === 429) {
+        res.writeHead(429, { "content-type": "application/json", "retry-after": "0", "ratelimit-remaining": "0", "ratelimit-reset": "0" });
+        return res.end(JSON.stringify({ success: false, code: 429, error: "too_many_requests", message: "slow down" }));
+      }
       const id = String(++srv.nextId);
       srv.orders.set(d.order.hash.toLowerCase(), { id, marketId: 1, amount: d.order.takerAmount, amountFilled: "0", status: "OPEN", order: d.order });
       if (srv.createMode === 502) return err(res, 502, "bad_gateway");
@@ -93,8 +97,13 @@ beforeAll(async () => {
         srv.fail401Once = false;
         return err(res, 401, "unauthorized", "expired");
       }
-      const data = [...srv.orders.values()].filter((o) => o.status === "OPEN").map((o) => ({ ...o, currency: "USDT", isNegRisk: false, isYieldBearing: false, strategy: "LIMIT" }));
-      return send(res, 200, { success: true, cursor: null, data });
+      // 分页：first 条一页，cursor 为偏移量
+      const all = [...srv.orders.values()].filter((o) => o.status === "OPEN").map((o) => ({ ...o, currency: "USDT", isNegRisk: false, isYieldBearing: false, strategy: "LIMIT" }));
+      const first = Number(url.searchParams.get("first") ?? 150);
+      const offset = Number(url.searchParams.get("after") ?? 0);
+      const data = all.slice(offset, offset + first);
+      const cursor = offset + first < all.length ? String(offset + first) : null;
+      return send(res, 200, { success: true, cursor, data });
     }
     if (url.pathname.startsWith("/v1/orders/0x")) {
       const o = srv.orders.get(url.pathname.slice("/v1/orders/".length).toLowerCase());
@@ -269,10 +278,86 @@ describe("实盘经纪商（模拟 API）", () => {
     // o2 是"结果不确定"的单，本地没有订单号，但交易所上仍挂着
     expect(srv.orders.get(o2.hash!.toLowerCase())!.status).toBe("OPEN");
     const sw = await lb.sweep(1);
-    expect(sw.remaining).toBe(0);
+    expect(sw.complete).toBe(true);
+    expect(sw.remainingOwned).toBe(0);
     expect(sw.removedOrderIds).toContain(srv.orders.get(o2.hash!.toLowerCase())!.id);
+    expect(sw.removedHashes).toContain(o2.hash!.toLowerCase());
     expect([...srv.orders.values()].filter((o) => o.status === "OPEN")).toHaveLength(0);
     // 再清一次：没有挂单
     expect((await lb.sweep(1)).removedOrderIds).toHaveLength(0);
+  });
+
+  it("兜底清理只撤本机订单：不属于本程序的挂单（手动单）不动，并计入 foreign", async () => {
+    const mine = order("o4", "UP", 45, 5);
+    const res = await lb.place({ order: mine, round: r });
+    expect(res.ok).toBe(true);
+    const foreignHash = "0x" + "ab".repeat(32);
+    srv.orders.set(foreignHash, { id: "999999", marketId: 1, amount: "5000000000000000000", amountFilled: "0", status: "OPEN", order: { hash: foreignHash } });
+    const owned = new Set([res.ok ? res.hash.toLowerCase() : ""]);
+    const sw = await lb.sweep(1, (h) => owned.has(h.toLowerCase()));
+    expect(sw.foreign).toBe(1);
+    expect(sw.remainingOwned).toBe(0);
+    expect(srv.orders.get(foreignHash)!.status).toBe("OPEN");
+    expect(srv.orders.get(res.ok ? res.hash.toLowerCase() : "")!.status).toBe("CANCELLED");
+    srv.orders.delete(foreignHash);
+  });
+  it("【回归】下单遇到 429：不自动重发（请求未被处理），结果为确定未发出", async () => {
+    srv.createMode = 429;
+    const before = srv.createPosts;
+    const res = await lb.place({ order: order("o429", "UP", 44, 5), round: r });
+    expect(srv.createPosts - before).toBe(1);
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.ambiguous).toBe(false);
+  });
+
+  it("【回归】订单账本写入失败（onSigned 抛错）或发送前中止：不发送订单", async () => {
+    const before = srv.createPosts;
+    const res = await lb.place({
+      order: order("oLedger", "UP", 44, 5),
+      round: r,
+      onSigned: () => {
+        throw new Error("disk full");
+      },
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toBe("ledger_write_failed");
+    const res2 = await lb.place({ order: order("oAbort", "UP", 44, 5), round: r, shouldAbort: () => "已到撤单时间" });
+    expect(res2.ok).toBe(false);
+    expect(srv.createPosts - before).toBe(0);
+  });
+
+  it("【回归】兜底清理读完全部分页（旧版本只读 10 页，第 11 页上的挂单会被漏掉却报告已撤净）", async () => {
+    for (let i = 0; i < 1600; i++) {
+      const h = "0x" + i.toString(16).padStart(64, "f");
+      srv.orders.set(h, { id: `fill${i}`, marketId: 2, amount: "1", amountFilled: "0", status: "OPEN", order: { hash: h } });
+    }
+    const targetHash = "0x" + "cd".repeat(32);
+    srv.orders.set(targetHash, { id: "target", marketId: 1, amount: "5000000000000000000", amountFilled: "0", status: "OPEN", order: { hash: targetHash } });
+    try {
+      const sw = await lb.sweep(1);
+      // 要么真的撤掉了第 11 页上的挂单，要么明确报告"清单不完整"——绝不能在漏看的情况下报告已撤净
+      expect(srv.orders.get(targetHash)!.status === "CANCELLED" || sw.complete === false).toBe(true);
+      expect(srv.orders.get(targetHash)!.status).toBe("CANCELLED");
+    } finally {
+      for (const [h, o] of [...srv.orders]) if (o.marketId === 2 || h === targetHash) srv.orders.delete(h);
+    }
+  });
+  it("【回归】同步时核对交易所记录的身份与数量：市场不符、成交量大于下单量的记录不采用", async () => {
+    const o = order("oId", "UP", 44, 5);
+    const res = await lb.place({ order: o, round: r });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    o.orderId = res.orderId;
+    o.hash = res.hash;
+    const so = srv.orders.get(res.hash.toLowerCase())!;
+    so.marketId = 2; // 交易所记录的市场与本地不符
+    expect(await lb.sync([o])).toEqual([]);
+    so.marketId = 1;
+    so.amountFilled = (BigInt(so.amount) * 2n).toString(); // 成交量大于下单量：无法解释
+    expect(await lb.sync([o])).toEqual([]);
+    so.amountFilled = "0";
+    const [u] = await lb.sync([o]);
+    expect(u!.filledShares).toBe(0);
+    so.status = "CANCELLED";
   });
 });

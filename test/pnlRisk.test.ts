@@ -78,12 +78,12 @@ describe("配置", () => {
 
   it("涨挂价 + 跌挂价必须 < 1", () => {
     const cfg = ConfigSchema.parse({ ladder: [{ price: 0.5, shares: 10 }] });
-    expect(validateConfig(cfg).join()).toMatch(/maxPairCost/);
+    expect(validateConfig(cfg).filter((i) => i.level === "error").map((i) => i.msg).join()).toMatch(/maxPairCost/);
   });
 
   it("梯子价格必须递减", () => {
     const cfg = ConfigSchema.parse({ ladder: [{ price: 0.47, shares: 5 }, { price: 0.48, shares: 5 }] });
-    expect(validateConfig(cfg).join()).toMatch(/递减/);
+    expect(validateConfig(cfg).filter((i) => i.level === "error").map((i) => i.msg).join()).toMatch(/递减/);
   });
 
   it("deepMerge：对象递归合并，数组整体覆盖", () => {

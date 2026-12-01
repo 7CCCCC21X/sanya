@@ -7,7 +7,11 @@
  *    - 价格与我方相同 → 先消耗排在我方之前的队列（下单时该价位已有的挂单量），超出部分成交我方；
  *    - 价格比我方好 → 不影响我方。
  * 2) 订单簿穿价：对手方最优价已经穿过我方价位（例如有人挂出低于我方买价的卖单）→ 本应与我方成交。
+ *    只在不使用成交记录时启用（useTrades=false）：两者同时启用会把同一笔流动性计两次。
  * 3) 撤单/下单有可配置的延迟；订单到过期时间自动失效。
+ * 4) post-only：下单时、以及订单真正生效（下单延迟之后）时盘口若已穿过我方价位 → 拒单（与真实交易所一致）。
+ * 5) 盘口只接受比已有快照更新的数据（乱序返回的旧盘口不会覆盖新盘口）；没有挂单的市场也保留最近盘口，
+ *    保证新挂单的排队位置按真实盘口计算（而不是默认排在最前面）。
  *
  * 这是近似模型：真实情况下我方挂单本身会改变他人的行为。结果仅用于验证程序逻辑和粗略评估。
  */
@@ -39,14 +43,20 @@ interface SimOrder {
   queueAhead: number;
   yesSide: "BID" | "ASK";
   yesTicks: number;
+  /** 已过下单延迟、通过了生效时的 post-only 检查 */
+  activated: boolean;
 }
 
 const EPS = 1e-9;
+/** 成交记录时间超前本机时钟的容忍度（小的时钟偏差照常入账） */
+const FUTURE_TOLERANCE_MS = 2000;
 
 export class PaperBroker implements Broker {
   readonly mode = "paper" as const;
   private readonly orders = new Map<string, SimOrder>();
   private readonly books = new Map<number, YesBook>();
+  /** 市场 → 最近一次喂入行情的时间（用于清理长期不活跃市场的缓存） */
+  private readonly lastFeedAt = new Map<number, number>();
   private readonly seenTrades = new Map<number, Set<string>>();
   private readonly crossConsumed = new Map<string, number>();
   private seq = 0;
@@ -57,7 +67,9 @@ export class PaperBroker implements Broker {
     private readonly clock: Clock,
   ) {}
 
-  async place({ order, round }: PlaceRequest): Promise<PlaceResult> {
+  async place({ order, round, onSigned, shouldAbort }: PlaceRequest): Promise<PlaceResult> {
+    const pre = shouldAbort?.();
+    if (pre) return { ok: false, error: "aborted", message: pre, retryable: false };
     const N = ticksPerUnit(round.market.decimalPrecision);
     const book = this.books.get(round.market.id);
     const ask = bestAsk(book, order.side, N);
@@ -67,10 +79,17 @@ export class PaperBroker implements Broker {
     if (order.expiresAt <= this.clock.now()) {
       return { ok: false, error: "create_order_expiry_too_soon", message: "过期时间已过", retryable: false };
     }
+    const seq = ++this.seq;
+    const hash = `0xpaper${seq.toString(16).padStart(8, "0")}`;
+    try {
+      onSigned?.(hash);
+    } catch (e) {
+      return { ok: false, error: "ledger_write_failed", message: (e as Error).message, retryable: false };
+    }
     const { yesSide, yesTicks } = yesCoord(order.side, order.priceTicks, N);
     const queueAhead = this.opts.queue === "back" ? yesLevelSize(book, yesSide, yesTicks) : 0;
     const now = this.clock.now();
-    const id = `paper-${++this.seq}`;
+    const id = `paper-${seq}`;
     this.orders.set(order.localId, {
       localId: order.localId,
       marketId: round.market.id,
@@ -85,8 +104,9 @@ export class PaperBroker implements Broker {
       queueAhead,
       yesSide,
       yesTicks,
+      activated: this.opts.placeLatencyMs <= 0,
     });
-    return { ok: true, orderId: id, hash: `0xpaper${this.seq.toString(16).padStart(8, "0")}` };
+    return { ok: true, orderId: id, hash };
   }
 
   async cancel(orders: BotOrder[]): Promise<CancelResult> {
@@ -129,7 +149,10 @@ export class PaperBroker implements Broker {
       const deadline = Math.min(o.activeUntil, o.expiresAt);
       if (done && now - deadline > 10 * 60_000) this.orders.delete(id);
     }
+    // 仍有订单、或最近 10 分钟喂过行情的市场保留缓存（盘口用于新挂单的排队位置与 post-only 检查）
     const live = new Set([...this.orders.values()].map((o) => o.marketId));
+    for (const [m, at] of this.lastFeedAt) if (now - at <= 10 * 60_000) live.add(m);
+    for (const m of [...this.lastFeedAt.keys()]) if (!live.has(m)) this.lastFeedAt.delete(m);
     for (const m of [...this.seenTrades.keys()]) if (!live.has(m)) this.seenTrades.delete(m);
     for (const m of [...this.books.keys()]) if (!live.has(m)) this.books.delete(m);
     for (const k of [...this.crossConsumed.keys()]) if (!live.has(Number(k.split(":")[0]))) this.crossConsumed.delete(k);
@@ -138,8 +161,27 @@ export class PaperBroker implements Broker {
   feed(market: MarketInfo, book: YesBook | null, trades: Trade[]): void {
     const now = this.clock.now();
     this.prune(now);
-    if (book) this.books.set(market.id, book);
-    const mine = [...this.orders.values()].filter((o) => o.marketId === market.id && o.filled < o.shares - EPS);
+    this.lastFeedAt.set(market.id, now);
+    if (book) {
+      // 只接受更新的盘口
+      const cur = this.books.get(market.id);
+      if (!cur || book.fetchedAt >= cur.fetchedAt) this.books.set(market.id, book);
+    }
+    const current = this.books.get(market.id) ?? null;
+    const N = ticksPerUnit(market.decimalPrecision);
+    // 下单延迟结束、订单真正生效：此时盘口若已穿过我方价位，post-only 会被交易所拒绝
+    for (const o of this.orders.values()) {
+      if (o.marketId !== market.id || o.activated || o.status !== "OPEN" || now < o.activeFrom) continue;
+      const ask = bestAsk(current, o.side, N);
+      if (ask !== null && o.priceTicks >= ask) {
+        o.status = "REJECTED";
+        o.activeUntil = o.activeFrom;
+        continue;
+      }
+      o.activated = true;
+      if (this.opts.queue === "back") o.queueAhead = Math.max(o.queueAhead, yesLevelSize(current, o.yesSide, o.yesTicks));
+    }
+    const mine = [...this.orders.values()].filter((o) => o.marketId === market.id && o.filled < o.shares - EPS && o.status !== "REJECTED");
     if (mine.length === 0) return;
 
     if (this.opts.useTrades && trades.length > 0) {
@@ -150,6 +192,7 @@ export class PaperBroker implements Broker {
       }
       for (const t of [...trades].sort((a, b) => a.ts - b.ts)) {
         if (seen.has(t.id)) continue;
+        if (t.ts > now + FUTURE_TOLERANCE_MS) continue; // 时间明显在"现在"之后（时钟偏差）：暂不入账，下次再处理
         seen.add(t.id);
         for (const yesSide of ["BID", "ASK"] as const) {
           const makers = t.makers.filter((m) => m.yesSide === yesSide);
@@ -159,25 +202,38 @@ export class PaperBroker implements Broker {
             .filter(
               (o) =>
                 o.yesSide === yesSide &&
+                o.status !== "REJECTED" &&
                 o.activeFrom < t.ts &&
                 t.ts < o.activeUntil &&
                 t.ts < o.expiresAt &&
                 o.filled < o.shares - EPS,
             )
             .sort((a, b) => (yesSide === "BID" ? b.yesTicks - a.yesTicks : a.yesTicks - b.yesTicks));
+          // 反事实撮合：taker 的量按价格优先依次到达各价位；同一价位上，按我方各模拟单前面的真实排队量
+          // （queueAhead，从小到大）把真实队列与我方单交错排列，前面的真实队列先成交，同价多笔模拟单共享同一笔量。
           let allocated = 0;
-          for (const o of ours) {
+          const levels = [...new Set(ours.map((o) => o.yesTicks))]; // ours 已按价格优先排序
+          for (const lvl of levels) {
             const better = makers
-              .filter((m) => (yesSide === "BID" ? m.yesTicks > o.yesTicks : m.yesTicks < o.yesTicks))
+              .filter((m) => (yesSide === "BID" ? m.yesTicks > lvl : m.yesTicks < lvl))
               .reduce((a, m) => a + m.shares, 0);
-            const at = makers.filter((m) => m.yesTicks === o.yesTicks).reduce((a, m) => a + m.shares, 0);
-            const sameAhead = Math.min(o.queueAhead, at);
-            o.queueAhead -= sameAhead;
-            const avail = V - better - allocated - sameAhead;
-            if (avail > EPS) {
-              const fill = Math.min(o.shares - o.filled, avail);
-              this.applyFill(o, fill);
-              allocated += fill;
+            // 到达本价位的量：总量 − 更优价位的真实成交 − 我方更优价位模拟单已吃掉的量
+            let left = Math.max(0, V - better - allocated);
+            let realConsumed = 0; // 本笔成交中，本价位队首被吃掉的真实挂单量
+            const atLevel = ours.filter((o) => o.yesTicks === lvl).sort((a, b) => a.queueAhead - b.queueAhead);
+            for (const o of atLevel) {
+              const realAhead = Math.max(0, o.queueAhead - realConsumed);
+              const eat = Math.min(realAhead, left);
+              realConsumed += eat;
+              left -= eat;
+              o.queueAhead -= Math.min(o.queueAhead, realConsumed);
+              if (realAhead - eat > EPS || left <= EPS) continue; // 前面还有真实排队，或量已用完
+              const fill = Math.min(o.shares - o.filled, left);
+              if (fill > EPS) {
+                this.applyFill(o, fill);
+                allocated += fill;
+                left -= fill;
+              }
             }
           }
         }
@@ -190,13 +246,12 @@ export class PaperBroker implements Broker {
       }
     }
 
-    if (this.opts.useBookCross && book) {
-      this.applyBookCross(market.id, book, mine, now);
-    }
-
-    // 盘口里同价位的量比我方记录的"排在前面的量"还少 → 前面的人已经撤单/成交了
-    if (book) {
+    // 不用成交记录时才用盘口推断：穿价成交、前方队列随盘口缩小。
+    // （与成交记录同时使用会重复计算：盘口变化本身就是那些成交造成的，晚到的成交记录会再扣一次队列）
+    if (!this.opts.useTrades && book && book === current) {
+      if (this.opts.useBookCross) this.applyBookCross(market.id, book, mine, now);
       for (const o of mine) {
+        if (!o.activated || book.fetchedAt < o.activeFrom) continue;
         const lvl = yesLevelSize(book, o.yesSide, o.yesTicks);
         if (lvl < o.queueAhead) o.queueAhead = lvl;
       }
@@ -204,15 +259,11 @@ export class PaperBroker implements Broker {
   }
 
   private applyBookCross(marketId: number, book: YesBook, mine: SimOrder[], now: number): void {
-    // 清理已经不存在的穿价档位记录
-    for (const key of [...this.crossConsumed.keys()]) {
-      if (!key.startsWith(`${marketId}:`)) continue;
-      const [, side, ticksStr] = key.split(":");
-      const levels = side === "ASK" ? book.asks : book.bids;
-      if (!levels.some((l) => l.ticks === Number(ticksStr))) this.crossConsumed.delete(key);
-    }
-    // 与成交记录路径一致：撤单生效（activeUntil）之前、过期之前的挂单都算在簿上
-    const active = mine.filter((o) => o.activeFrom <= now && now < o.activeUntil && now < o.expiresAt);
+    // 已用过的穿价量按价位累计，不因该价位在某次快照里短暂消失而清零（否则同一流动性会被重复计算）。
+    // 只用订单生效之后抓取的盘口（早于生效的旧快照不能让我方成交）。
+    const active = mine.filter(
+      (o) => o.activated && o.activeFrom <= now && book.fetchedAt >= o.activeFrom && book.fetchedAt < o.activeUntil && now < o.expiresAt,
+    );
     // 我方 Yes 买单（买涨）：被 Yes 卖盘中价格 ≤ 我方的量穿过
     const bids = active.filter((o) => o.yesSide === "BID").sort((a, b) => b.yesTicks - a.yesTicks);
     for (const o of bids) {
@@ -241,9 +292,12 @@ export class PaperBroker implements Broker {
       this.crossConsumed.set(key, consumed);
       return;
     }
-    const take = Math.min(o.shares - o.filled, avail);
-    this.crossConsumed.set(key, consumed + take);
-    this.applyFill(o, take);
+    // 保守：同价位排在我方之前的量先成交
+    const ahead = Math.min(o.queueAhead, avail);
+    o.queueAhead -= ahead;
+    const take = Math.min(o.shares - o.filled, avail - ahead);
+    this.crossConsumed.set(key, consumed + ahead + Math.max(0, take));
+    if (take > EPS) this.applyFill(o, take);
   }
 
   private applyFill(o: SimOrder, shares: number): void {
@@ -260,7 +314,7 @@ export class PaperBroker implements Broker {
     for (const o of this.orders.values()) {
       if (o.marketId !== marketId) continue;
       if (o.filled >= o.shares - EPS) continue;
-      if (now < o.activeUntil && now < o.expiresAt && o.status !== "EXPIRED") n++;
+      if (now < o.activeUntil && now < o.expiresAt && o.status !== "EXPIRED" && o.status !== "REJECTED") n++;
     }
     return n;
   }

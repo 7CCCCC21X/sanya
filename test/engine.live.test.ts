@@ -90,13 +90,15 @@ class FakeExchange implements Broker {
 
   async sweep(marketId: number): Promise<SweepResult> {
     const removedOrderIds: string[] = [];
+    const removedHashes: string[] = [];
     for (const e of this.orders.values()) {
       if (e.marketId === marketId && e.status === "OPEN") {
         e.status = "CANCELLED";
         removedOrderIds.push(e.id);
+        removedHashes.push(e.hash);
       }
     }
-    return { removedOrderIds, remaining: 0 };
+    return { complete: true, removedOrderIds, removedHashes, remainingOwned: 0, foreign: 0 };
   }
 
   openOn(marketId: number): number {

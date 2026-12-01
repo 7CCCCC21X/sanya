@@ -220,8 +220,14 @@ export class SyntheticMarket implements MarketDataApi {
     };
   }
 
+  /** 清理早已结束的轮次（长时间模拟时避免内存持续增长；需要时会按种子重新生成，结果一致）。 */
+  private gc(now: number): void {
+    for (const [idx, r] of this.rounds) if (r.endsAt < now - 2 * 3600_000) this.rounds.delete(idx);
+  }
+
   async getActiveRounds(): Promise<RoundInfo[]> {
     const now = this.clock.now();
+    this.gc(now);
     const out: RoundInfo[] = [];
     const len = this.o.roundSec * 1000;
     const first = Math.max(0, Math.floor((now - this.o.startMs) / len));

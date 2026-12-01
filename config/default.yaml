@@ -22,11 +22,14 @@ timing:
   requireExpiryBeforeOpen: true
   minExpirySec: 130 # 平台要求 ≥120 秒，留 10 秒余量
   discoveryIntervalSec: 30 # 多久刷新一次轮次列表
+  marketPollSec: 10 # 挂单期间多久确认一次市场状态（暂停/只能撤单/下架 → 立即撤掉全部挂单）
   tickMs: 500 # 主循环间隔
   bookPollMs: 1000 # 订单簿轮询间隔
   ordersPollMs: 1500 # 实盘：查询自己订单成交情况的间隔
   tradesPollMs: 2000 # 纸面：拉取成交记录（用于模拟成交）的间隔
   maxBookAgeMs: 5000 # 盘口超过这么久没更新就不下新单
+  cancelSettleMs: 5000 # 撤单确认后，剩余份数仍按"可能成交"计入风控与资金占用的时长（撤单前已撮合的部分可能稍后才计入）
+  expiryGraceMs: 5000 # 下单结果不确定的订单：过了签名过期时间多久仍查不到，才视为没下成功
   settlementPollSec: 20 # 收盘后查询结算结果的间隔
   settlementTimeoutMin: 180
 
@@ -40,7 +43,7 @@ ladder:
   - { price: 0.45, shares: 5 }
   - { price: 0.44, shares: 5 }
   - { price: 0.43, shares: 5 }
-clipShares: 5 # 每档拆成若干小单，便于一边成交后精确撤量/配平
+clipShares: 5 # 每档拆成若干小单（≥1 份），便于一边成交后精确撤量/配平
 minOrderValueUsd: 1.05 # 平台单笔买单最低 1 USDT
 
 pairing:
@@ -62,7 +65,8 @@ risk:
   maxWorstLossPerMarket: 50 # 每盘最坏情况亏损上限（假设挂单全部成交且押错）
   maxSharesPerSide: 50 # 每盘单边份数上限（含配对单；配对单为降低风险可超出 maxCostPerMarket，但受此限制）
   maxOpenExposure: 150 # 所有未结算盘最坏亏损之和上限（文档：周末总风险 ≈$150–250）
-  sessionMaxLoss: 200 # 本次运行累计亏损达到此值即熔断（不再开新盘）
+  sessionMaxLoss: 200 # 累计亏损达到此值即熔断（不再开新盘；触发后锁存）
+  lossLimitScope: day # day：按自然日（log.tz）统计，含本数据目录的历史记录，重启不清零；session：仅本次运行
   pauseWindows: # 暂停时段（按开盘时间判断）。文档：周末 12 时、19 时三家都亏，可暂停
     - { tz: Asia/Shanghai, days: [6, 0], hours: [12, 19] } # 0=周日 6=周六
   minUsdtReserve: 5 # 实盘：USDT 余额至少保留这么多不用于挂单
@@ -77,8 +81,8 @@ levelGuard:
 
 paper: # 纸面成交模型（真实行情 + 反事实估算，见 README）
   queue: back # back：排在同价位已有挂单之后（保守）；front：排最前（乐观）
-  useBookCross: true # 对手价穿过我方价位视为成交
-  useTrades: true # 用真实成交记录估算我方成交
+  useTrades: true # 用真实成交记录估算我方成交（推荐）
+  useBookCross: true # 仅在 useTrades=false 时生效：对手价穿过我方价位视为成交（两者同时用会重复计算同一笔流动性）
   cancelLatencyMs: 300
   placeLatencyMs: 300
 
@@ -88,7 +92,10 @@ live:
   # 若用普通 EOA 钱包：留空，PREDICT_PRIVATE_KEY 填该钱包私钥。
   predictAccount: ""
   selfTradePrevention: CANCEL_TAKER # 防止自己的单互相成交
-  autoRedeem: false # 结算后自动赎回赢方份额（链上交易，会在启动确认中列出）
+  autoRedeem: false # 结算后自动赎回赢方份额（链上交易，会在启动确认中列出；按交易所仓位的真实数量赎回）
+  # 开盘前兜底清理、启动与退出时撤单的范围：bot 只撤本程序签发的挂单（data/live/orders.jsonl 订单账本）；
+  # all 也撤该市场里的其他挂单（例如你手动挂的单）
+  sweepScope: bot
   maxRuntimeHours: 0 # >0 时运行这么多小时后自动停止
   # rpcUrl: https://bsc-dataseed.bnbchain.org/
 

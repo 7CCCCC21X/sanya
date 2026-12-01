@@ -20,7 +20,12 @@ export function buildPlannerParams(
     const shares = Math.round(l.shares * mult * 100) / 100;
     if (shares <= 0) continue;
     if (shares < minSharesAt(priceTicks, N, cfg.minOrderValueUsd)) continue;
-    if (ladder.length > 0 && ladder[ladder.length - 1]!.priceTicks === priceTicks) continue;
+    const prev = ladder[ladder.length - 1];
+    if (prev && prev.priceTicks === priceTicks) {
+      // 两个配置价位按市场精度取整后落在同一 tick：合并份数（配置校验会提示）
+      prev.shares = Math.round((prev.shares + shares) * 100) / 100;
+      continue;
+    }
     ladder.push({ priceTicks, shares });
   }
   return {

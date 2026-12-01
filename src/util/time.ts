@@ -13,6 +13,23 @@ export class RealClock implements Clock {
   }
 }
 
+/**
+ * 以服务器时间为准的时钟：本机时间 + 服务器时钟偏差（来自 API 响应头 Date 的中位数）。
+ * 所有与开盘时间、订单过期时间相关的判断都用它，避免本机时钟偏差导致撤单迟到或下单被拒。
+ */
+export class OffsetClock implements Clock {
+  constructor(
+    private readonly base: Clock,
+    private readonly offsetMs: () => number | null,
+  ) {}
+  now(): number {
+    return this.base.now() + (this.offsetMs() ?? 0);
+  }
+  sleep(ms: number): Promise<void> {
+    return this.base.sleep(ms);
+  }
+}
+
 export class VirtualClock implements Clock {
   constructor(public t: number) {}
   now(): number {
@@ -83,6 +100,16 @@ export function fmtTime(ms: number, tz = "Asia/Shanghai", withMs = false): strin
 export function fmtHm(ms: number, tz = "Asia/Shanghai"): string {
   const p = tzParts(ms, tz);
   return `${pad(p.hour)}:${pad(p.minute)}`;
+}
+
+/** 时区名是否有效（IANA，例如 Asia/Shanghai）。 */
+export function isValidTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz }).format(0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** YYYYMMDD（指定时区），用于按天切分日志文件。 */

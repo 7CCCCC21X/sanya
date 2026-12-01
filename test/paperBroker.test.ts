@@ -87,8 +87,11 @@ describe("纸面成交模型", () => {
     expect((await filled(pb, lo)).filledShares).toBe(2);
   });
 
-  it("对手价穿过我方价位视为成交，同一流动性不重复计算", async () => {
-    const { clock, pb, r } = await setup([[47, 10]], [[51, 40]]);
+  it("（不用成交记录时）对手价穿过我方价位视为成交，同一流动性不重复计算", async () => {
+    const clock = new VirtualClock(1_000_000);
+    const pb = new PaperBroker({ ...opts, useTrades: false }, clock);
+    const r = round();
+    pb.feed(r.market, book([[47, 10]], [[51, 40]], clock.now()), []);
     const o = order("a", "UP", 49, 10);
     await pb.place({ order: o, round: r });
     clock.t += 1000;

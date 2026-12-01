@@ -100,9 +100,9 @@ describe("规划器：对称梯子（文档 4.2）", () => {
     expect(sharesAt(a, "DOWN", 49)).toBe(10);
   });
 
-  it("最坏亏损上限截断梯子", () => {
+  it("最坏亏损上限截断梯子（同一价位涨跌成对下单）", () => {
     const a = plan(input({ maxWorstLoss: 5 }), P);
-    expect(places(a).map((p) => `${p.side}${p.priceTicks}`)).toEqual(["UP49", "UP49", "DOWN49", "DOWN49"]);
+    expect(places(a).map((p) => `${p.side}${p.priceTicks}`)).toEqual(["UP49", "DOWN49", "UP49", "DOWN49"]);
   });
 
   it("资金不足时新单总额不超过可用资金", () => {

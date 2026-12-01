@@ -32,6 +32,10 @@ export interface MarketInfo {
   outcomeNames: Record<Side, string>;
   /** 结算后：赢的一边；平局为 TIE；未结算为 null */
   winner: Winner | null;
+  /** maker 费率（bps）。策略前提是 maker 不收费：不为 0 时不挂单 */
+  makerFeeBps?: number;
+  /** 市场启用了撤单锁（speed bump）：无法保证开盘前撤单，不挂单 */
+  removalLocked?: boolean;
 }
 
 export interface RoundInfo {
@@ -117,6 +121,15 @@ export interface BotOrder {
   lastCheckedAt?: number;
   /** 下单结果不确定（可能已在簿上）的时间；按 hash 追踪直到查明 */
   ambiguousSince?: number;
+  /** 撤单被确认移除的时间 */
+  removedAt?: number;
+  /**
+   * 撤单确认后的"结算确认窗口"截止时间：撤单前已撮合、尚未结算的部分可能稍后才计入成交，
+   * 窗口内仍把剩余份数当作"可能成交"计入挂单占用与风控，避免在其上叠加替代单。
+   */
+  settleUntil?: number;
+  /** 连续按哈希查询返回 404 的次数 */
+  notFoundCount?: number;
   rejectReason?: string;
 }
 
@@ -127,4 +140,6 @@ export interface FillEvent {
   priceTicks: number;
   shares: number;
   ts: number;
+  /** 精确成交价（0-1）。为空时用 priceTicks/N；重启恢复的仓位用其真实均价 */
+  price?: number;
 }

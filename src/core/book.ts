@@ -32,6 +32,10 @@ export function weiToShares(amountWei: string): number {
 
 /** tick → wei 价格（bigint）。 */
 export function ticksToWei(ticks: number, decimalPrecision: number): bigint {
+  if (!Number.isInteger(ticks) || ticks < 0) throw new Error(`价格 tick 必须是非负整数：${ticks}`);
+  if (!Number.isInteger(decimalPrecision) || decimalPrecision < 0 || decimalPrecision > 18) {
+    throw new Error(`价格精度必须是 0–18 的整数：${decimalPrecision}`);
+  }
   return BigInt(ticks) * 10n ** BigInt(18 - decimalPrecision);
 }
 
@@ -85,15 +89,19 @@ export function parseApiBook(
 ): YesBook {
   const conv = (arr: unknown): Level[] => {
     if (!Array.isArray(arr)) return [];
-    const out: Level[] = [];
+    // 价格必须在 (0,1) 内；四舍五入到同一 tick 的档位合并
+    const merged = new Map<number, number>();
     for (const lvl of arr) {
       if (!Array.isArray(lvl) || lvl.length < 2) continue;
       const price = Number(lvl[0]);
       const shares = Number(lvl[1]);
       if (!Number.isFinite(price) || !Number.isFinite(shares) || shares <= 0) continue;
-      out.push({ ticks: priceToTicksRound(price, N), shares });
+      if (!(price > 0 && price < 1)) continue;
+      const ticks = priceToTicksRound(price, N);
+      if (ticks < 1 || ticks > N - 1) continue;
+      merged.set(ticks, (merged.get(ticks) ?? 0) + shares);
     }
-    return out;
+    return [...merged.entries()].map(([ticks, shares]) => ({ ticks, shares }));
   };
   const bids = conv(raw.bids).sort((a, b) => b.ticks - a.ticks);
   const asks = conv(raw.asks).sort((a, b) => a.ticks - b.ticks);

@@ -5,7 +5,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=20.12"
+    "node": ">=20.19"
   },
   "scripts": {
     "paper": "tsx src/cli.ts run --mode paper",
@@ -19,13 +19,15 @@
     "bot": "tsx src/cli.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "build": "tsc -p tsconfig.build.json"
+    "build": "tsc -p tsconfig.build.json",
+    "start:paper": "npm run build && node dist/cli.js run --mode paper",
+    "start:live": "npm run build && node dist/cli.js run --mode live"
   },
   "dependencies": {
     "@predictdotfun/sdk": "1.3.8",
     "ethers": "6.17.0",
-    "yaml": "^2.9.1",
-    "zod": "^4.6.7"
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.20.7",
